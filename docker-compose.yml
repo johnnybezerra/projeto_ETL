@@ -1,0 +1,175 @@
+version: '3.8'
+
+# =============================================================
+# Jornada Data Engineer & Analytics — Turma 03
+# Ambiente completo: MinIO + Airflow + PostgreSQL + Metabase
+#
+# Portas:
+#   9000 → MinIO API S3 - 
+#   9001 → MinIO Console
+#   8080 → Airflow UI
+#   5432 → PostgreSQL Airflow  (backend do Airflow)
+#   5433 → PostgreSQL Metabase (backend do Metabase)
+#   5434 → PostgreSQL Data     (banco do projeto — Gold + Metabase conecta aqui)
+#   3000 → Metabase UI
+# =============================================================
+
+services:
+
+  # MinIO — Object Storage (Data Lake Bronze/Silver/Gold)
+  # Console : http://localhost:9001
+  # API S3  : http://localhost:9000
+  minio:
+    image: minio/minio
+    container_name: minio
+    environment:
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+  
+  # PostgreSQL — backend do Airflow
+  # Host : localhost:5432
+  # Banco : airflow
+  postgres-airflow:
+    image: postgres:16
+    container_name: postgres-airflow
+    environment:
+      POSTGRES_USER:     ${PG_AIRFLOW_USER}
+      POSTGRES_PASSWORD: ${PG_AIRFLOW_PASSWORD}
+      POSTGRES_DB:       ${PG_AIRFLOW_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_airflow_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "airflow", "-U", "post_airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped  
+ 
+  # PostgreSQL — banco de dados do projeto (Gold + Metabase)
+  # Host : localhost:5434
+  # Banco : turma03
+  postgres_data:
+    image: postgres:16
+    container_name: postgres-data
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-q", "-d", "turma03", "-U"]
+      timeout: 45s
+      interval: 10s
+      retries: 10
+    restart: always
+    environment:
+      POSTGRES_USER:     ${PG_DATA_USER}
+      POSTGRES_PASSWORD: ${PG_DATA_PASSWORD}
+      POSTGRES_DB:       ${PG_DATA_DB}
+    volumes:
+      - /tmp/database:/var/lib/postgresql_programai/data
+    ports:
+      - "5434:5432"
+  
+  # Airflow — orquestrador de pipelines
+  # UI    : http://localhost:8080
+  airflow:
+    build:
+      context: .
+      dockerfile: airflow/config_airflow/airflow.Dockerfile
+    container_name: airflow
+    environment:
+      # Conexão com PostgreSQL Backend do Airflow
+      AIRFLOW__CORE__EXECUTOR:        LocalExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://post_airflow:airflow_123@postgres-airflow:5432/airflow
+      # Configurações gerais
+      AIRFLOW__CORE__LOAD_EXAMPLES:             'False'
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOGGING_LEVEL:             INFO
+      # Credenciais MinIO (acessíveis dentro das DAGs via os.getenv)
+      MINIO_ENDPOINT:   http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      # Credenciais NovaDrive (acessíveis dentro das DAGs via os.getenv)
+      DB_HOST:     ${DB_HOST}
+      DB_PORT:     ${DB_PORT}
+      DB_NAME:     ${DB_NAME}
+      DB_USER:     ${DB_USER}
+      DB_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      postgres-airflow:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/config_airflow:/opt/airflow/config_airflow
+    command:
+      bash -c "
+      airflow db init &&
+      airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password admin123 &&
+      airflow scheduler &
+      airflow webserver
+      "
+    restart: unless-stopped
+
+
+  # PostgreSQL — backend do Metabase
+  # Host : localhost:5433
+  # Banco : metabase
+  postgres-metabase:
+    image: postgres:15
+    container_name: postgres-metabase
+    environment:
+      POSTGRES_DB:       ${PG_METABASE_DB}
+      POSTGRES_USER:     ${PG_METABASE_USER}
+      POSTGRES_PASSWORD: ${PG_METABASE_PASSWORD}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_metabase_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "${PG_METABASE_DB}", "-U", "${PG_METABASE_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Metabase — visualização e dashboards
+  # UI : http://localhost:3000
+  metabase:
+    image: metabase/metabase:v0.55.14.2
+    container_name: metabase
+    environment:
+      MB_DB_TYPE:   postgres
+      MB_DB_DBNAME: ${PG_METABASE_DB}
+      MB_DB_PORT:   5432
+      MB_DB_USER:   ${PG_METABASE_USER}
+      MB_DB_PASS:   ${PG_METABASE_PASSWORD}
+      MB_DB_HOST:   postgres-metabase
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres-metabase:
+        condition: service_healthy
+    volumes:
+      - metabase_data:/metabase-data
+    restart: unless-stopped
+
+volumes:
+  minio_data:
+  postgres_airflow_data:
+  postgres_data:
+  postgres_metabase_data:
+  metabase_data:
